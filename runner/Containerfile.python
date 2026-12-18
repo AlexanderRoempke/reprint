@@ -1,0 +1,7 @@
+FROM docker.io/library/python:3.13-slim
+WORKDIR /app
+COPY runner/server.py /app/server.py
+COPY modules/python/main.py /module/main.py
+ENV MODULE_LANGUAGE=python PYTHONDONTWRITEBYTECODE=1
+USER 10001:10001
+CMD ["python3", "/app/server.py"]

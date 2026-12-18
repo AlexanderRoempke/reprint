@@ -1,0 +1,89 @@
+# Reprint · Plattform in Livebook
+
+```elixir
+Mix.install([{:kino_reprint, path: "/opt/kino_reprint"}, {:kino, "~> 0.19.0"}])
+
+md_table = fn
+  [] ->
+    "_keine Einträge_"
+
+  [first | _] = rows ->
+    cols = Map.keys(first)
+    head = "| " <> Enum.map_join(cols, " | ", &to_string/1) <> " |"
+    sep = "| " <> Enum.map_join(cols, " | ", fn _ -> "---" end) <> " |"
+    body = Enum.map_join(rows, "\n", fn r -> "| " <> Enum.map_join(cols, " | ", fn c -> to_string(r[c]) end) <> " |" end)
+    Enum.join([head, sep, body], "\n")
+end
+```
+
+Dieses Notebook ist die Verwaltungsoberfläche der Plattform: Geräte,
+Versuchspläne und Ergebnisse — alles direkt aus Livebook, ohne separate
+Webseite. Kein Setup nötig: die Aufrufe nutzen das Server-Token aus der
+Livebook-Umgebung (optional überschreibbar per Secret `REPRINT_TOKEN`).
+
+Versuchspläne mit Faktoren, Wiederholungen und Vorschau verwaltest du in
+`06_antraege.livemd`. Dieses Verwaltungsnotebook liest ausschließlich bestehende Daten.
+
+## Geräteübersicht
+
+```elixir
+now = DateTime.utc_now()
+
+devices =
+  KinoReprint.devices()
+  |> Enum.map(fn d ->
+    online =
+      case d["last_seen"] && DateTime.from_iso8601(d["last_seen"]) do
+        {:ok, seen, _} -> DateTime.diff(now, seen) < 45
+        _ -> false
+      end
+
+    %{
+      name: d["name"],
+      typ: d["kind"],
+      status: if(online, do: "online", else: "offline"),
+      letzter_kontakt: d["last_seen"] || "nie",
+      telemetrie: inspect(d["telemetry"])
+    }
+  end)
+
+Kino.Markdown.new(md_table.(devices))
+```
+
+## Modulausführungspläne (unveränderliche Revisionen)
+
+Gleicher Name erzeugt eine neue, unveränderliche Revision — nichts wird
+überschrieben. Die Datenbank (eigener Container) ist die einzige Quelle.
+
+```elixir
+plans =
+  KinoReprint.plans()
+  |> Enum.map(fn p ->
+    %{
+      id: p["id"],
+      name: p["name"],
+      revision: p["revision"],
+      modul: p["spec"]["module"],
+      werte: Enum.join(p["spec"]["values"], ", ")
+    }
+  end)
+
+Kino.Markdown.new(md_table.(plans))
+```
+
+## Ergebnisse
+
+```elixir
+runs =
+  KinoReprint.runs()
+  |> Enum.map(fn r ->
+    %{
+      zeit: r["inserted_at"],
+      plan: String.slice(r["plan_id"], 0, 8),
+      status: r["status"],
+      ergebnis: inspect(r["output"] || r["error"])
+    }
+  end)
+
+Kino.Markdown.new(md_table.(runs))
+```

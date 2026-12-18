@@ -1,0 +1,196 @@
+diff --git a/assets/js/hooks/cell_editor/live_editor/codemirror/languages.js b/assets/js/hooks/cell_editor/live_editor/codemirror/languages.js
+index fc48abf..124a139 100644
+--- a/assets/js/hooks/cell_editor/live_editor/codemirror/languages.js
++++ b/assets/js/hooks/cell_editor/live_editor/codemirror/languages.js
+@@ -13,6 +13,7 @@ import { python } from "@codemirror/lang-python";
+ import { yaml } from "@codemirror/lang-yaml";
+ import { javascript } from "@codemirror/lang-javascript";
+ import { erlang } from "@codemirror/legacy-modes/mode/erlang";
++import { rust } from "@codemirror/legacy-modes/mode/rust";
+ import { dockerFile } from "@codemirror/legacy-modes/mode/dockerfile";
+ import { shell } from "@codemirror/legacy-modes/mode/shell";
+ import { toml } from "@codemirror/legacy-modes/mode/toml";
+@@ -38,6 +39,11 @@ const pythonDesc = LanguageDescription.of({
+   support: python(),
+ });
+ 
++const rustDesc = LanguageDescription.of({
++  name: "Rust",
++  support: new LanguageSupport(StreamLanguage.define(rust)),
++});
++
+ const yamlDesc = LanguageDescription.of({
+   name: "YAML",
+   support: yaml(),
+@@ -93,6 +99,7 @@ const markdownDesc = LanguageDescription.of({
+       erlangDesc,
+       sqlDesc,
+       pythonDesc,
++      rustDesc,
+       yamlDesc,
+       jsonDesc,
+       xmlDesc,
+@@ -111,6 +118,7 @@ export const languages = [
+   erlangDesc,
+   sqlDesc,
+   pythonDesc,
++  rustDesc,
+   yamlDesc,
+   jsonDesc,
+   xmlDesc,
+diff --git a/lib/livebook/live_markdown/export.ex b/lib/livebook/live_markdown/export.ex
+index ce73e79..53154be 100644
+--- a/lib/livebook/live_markdown/export.ex
++++ b/lib/livebook/live_markdown/export.ex
+@@ -346,7 +346,7 @@ defmodule Livebook.LiveMarkdown.Export do
+   defp add_markdown_annotation_before_elixir_block(ast) do
+     Enum.flat_map(ast, fn
+       {"pre", _, [{"code", [{"class", language}], [_source], %{}}], %{}} = ast_node
+-      when language in ["elixir", "erlang", "python", "pyproject.toml"] ->
++      when language in ["elixir", "erlang", "python", "rust", "pyproject.toml"] ->
+         [{:comment, [], [~s/livebook:{"force_markdown":true}/], %{comment: true}}, ast_node]
+ 
+       ast_node ->
+diff --git a/lib/livebook/live_markdown/import.ex b/lib/livebook/live_markdown/import.ex
+index b32a6a9..80370f3 100644
+--- a/lib/livebook/live_markdown/import.ex
++++ b/lib/livebook/live_markdown/import.ex
+@@ -164,7 +164,7 @@ defmodule Livebook.LiveMarkdown.Import do
+          [{"pre", _, [{"code", [{"class", language}], [source], %{}}], %{}} | ast],
+          elems
+        )
+-       when language in ["elixir", "erlang", "python", "pyproject.toml"] do
++       when language in ["elixir", "erlang", "python", "rust", "pyproject.toml"] do
+     {outputs, ast} = take_outputs(ast, [])
+ 
+     language = String.to_atom(language)
+diff --git a/lib/livebook/notebook.ex b/lib/livebook/notebook.ex
+index ca40390..4f0e17d 100644
+--- a/lib/livebook/notebook.ex
++++ b/lib/livebook/notebook.ex
+@@ -139,7 +139,7 @@ defmodule Livebook.Notebook do
+   def enabled_languages(notebook) do
+     python_setup_cell_id = Cell.extra_setup_cell_id(:"pyproject.toml")
+     python_enabled? = Enum.any?(notebook.setup_section.cells, &(&1.id == python_setup_cell_id))
+-    if(python_enabled?, do: [:python], else: []) ++ [:elixir, :erlang]
++    if(python_enabled?, do: [:python], else: []) ++ [:elixir, :erlang, :rust]
+   end
+ 
+   @doc """
+diff --git a/lib/livebook/notebook/cell/code.ex b/lib/livebook/notebook/cell/code.ex
+index b53024c..b28abf8 100644
+--- a/lib/livebook/notebook/cell/code.ex
++++ b/lib/livebook/notebook/cell/code.ex
+@@ -51,7 +51,8 @@ defmodule Livebook.Notebook.Cell.Code do
+     [
+       %{name: "Elixir", language: :elixir},
+       %{name: "Erlang", language: :erlang},
+-      %{name: "Python", language: :python}
++      %{name: "Python", language: :python},
++      %{name: "Rust", language: :rust}
+     ]
+   end
+ end
+diff --git a/lib/livebook/reprint_rust.ex b/lib/livebook/reprint_rust.ex
+new file mode 100644
+index 0000000..f2f47af
+--- /dev/null
++++ b/lib/livebook/reprint_rust.ex
+@@ -0,0 +1,24 @@
++defmodule Livebook.ReprintRust do
++  @moduledoc false
++  # Runs on the server node: the runtime node has no HTTP client in its code path.
++  def run(source) do
++    url = System.get_env("REPRINT_SERVER_URL", "http://platform:4000")
++    token = System.get_env("REPRINT_ADMIN_TOKEN", "")
++
++    case Req.post(url <> "/api/rust/run",
++           json: %{source: source},
++           headers: [{"authorization", "Bearer " <> token}],
++           retry: false,
++           receive_timeout: 60_000
++         ) do
++      {:ok, %{status: 200, body: %{"status" => _} = output}} ->
++        output
++
++      {:ok, %{status: status, body: body}} ->
++        %{"status" => "error", "stdout" => "", "stderr" => "Platform HTTP #{status}: #{inspect(body)}"}
++
++      {:error, reason} ->
++        %{"status" => "error", "stdout" => "", "stderr" => "Platform unreachable: #{inspect(reason)}"}
++    end
++  end
++end
+diff --git a/lib/livebook/runtime/evaluator.ex b/lib/livebook/runtime/evaluator.ex
+index e176c64..4802135 100644
+--- a/lib/livebook/runtime/evaluator.ex
++++ b/lib/livebook/runtime/evaluator.ex
+@@ -436,6 +436,7 @@ defmodule Livebook.Runtime.Evaluator do
+         :elixir -> eval_elixir(code, context.binding, context.env)
+         :erlang -> eval_erlang(code, context.binding, context.env, state.tmp_dir)
+         :python -> eval_python(code, context.binding, context.env)
++        :rust -> eval_rust(code, context.binding, context.env)
+         :"pyproject.toml" -> eval_pyproject_toml(code, context.binding, context.env)
+       end
+ 
+@@ -945,6 +946,22 @@ defmodule Livebook.Runtime.Evaluator do
+   @compile {:no_warn_undefined, {Pythonx, :uv_init, 1}}
+   @compile {:no_warn_undefined, {Pythonx, :decode, 1}}
+ 
++  defp eval_rust(code, binding, env) do
++    output =
++      case Node.list(:visible) ++ Node.list(:hidden) do
++        [parent | _] -> :rpc.call(parent, Livebook.ReprintRust, :run, [code], 65_000)
++        [] -> {:error, :no_server_node}
++      end
++
++    output =
++      case output do
++        %{"status" => _} = output -> output
++        other -> %{"status" => "error", "stdout" => "", "stderr" => "Rust bridge failed: #{inspect(other)}"}
++      end
++
++    {{:ok, output, Keyword.put(binding, :rust_result, output), env}, []}
++  end
++
+   defp eval_python(code, binding, env) do
+     with :ok <- ensure_pythonx() do
+       {result, _diagnostics} =
+diff --git a/lib/livebook/runtime/evaluator/formatter.ex b/lib/livebook/runtime/evaluator/formatter.ex
+index b3ff240..123d58b 100644
+--- a/lib/livebook/runtime/evaluator/formatter.ex
++++ b/lib/livebook/runtime/evaluator/formatter.ex
+@@ -96,6 +96,14 @@ defmodule Livebook.Runtime.Evaluator.Formatter do
+     %{type: :error, message: formatted, context: nil}
+   end
+ 
++  def format_result(:rust, {:ok, %{"status" => "ok", "stdout" => stdout}}) do
++    if stdout == "", do: %{type: :ignored}, else: %{type: :terminal_text, text: stdout, chunk: false}
++  end
++
++  def format_result(:rust, {:ok, %{"stderr" => stderr}}) do
++    %{type: :error, message: stderr, context: nil}
++  end
++
+   def format_result(:"pyproject.toml", {:ok, _value}) do
+     %{type: :terminal_text, text: "Ok", chunk: false}
+   end
+diff --git a/lib/livebook_web/components/notebook_components.ex b/lib/livebook_web/components/notebook_components.ex
+index 80ce28a..7d19960 100644
+--- a/lib/livebook_web/components/notebook_components.ex
++++ b/lib/livebook_web/components/notebook_components.ex
+@@ -124,6 +124,14 @@ defmodule LivebookWeb.NotebookComponents do
+     """
+   end
+ 
++  def language_icon(%{language: "rust"} = assigns) do
++    ~H"""
++    <svg class={@class} viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
++      <text x="12" y="18" text-anchor="middle" font-size="17" font-family="monospace" fill="currentColor">R</text>
++    </svg>
++    """
++  end
++
+   def language_icon(%{language: "pyproject.toml"} = assigns) do
+     ~H"""
+     <svg class={@class} xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">

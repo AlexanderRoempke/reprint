@@ -1,0 +1,14 @@
+FROM docker.io/library/elixir:1.19-otp-28-slim
+ENV MIX_ENV=prod ERL_FLAGS="+S 4:4"
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN mix local.hex --force && mix local.rebar --force
+COPY mix.exs mix.lock ./
+RUN mix deps.get --only prod && mix deps.compile
+COPY config config
+COPY lib lib
+COPY priv priv
+RUN mix compile && mix release
+RUN chown -R 10001:10001 /app
+USER 10001:10001
+CMD ["/app/_build/prod/rel/reprint/bin/reprint", "start"]

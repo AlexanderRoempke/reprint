@@ -1,0 +1,8 @@
+.git
+.env
+.edge.env
+artifacts
+**/deps
+**/_build
+**/target
+**/__pycache__

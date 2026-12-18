@@ -1,0 +1,12 @@
+{
+  "python.mean": {
+    "language": "python",
+    "source_sha256": "04862d70c21666e1141cdd1c9831e04b4c09026bb1466958ae58a27f2b2d542f",
+    "protocol": 1
+  },
+  "rust.mean": {
+    "language": "rust",
+    "source_sha256": "32f4c9d7d31638b6abaf817a1550d926feae5d10d523f6fde4e75bc9ce88620e",
+    "protocol": 1
+  }
+}

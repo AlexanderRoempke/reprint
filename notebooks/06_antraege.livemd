@@ -1,0 +1,343 @@
+<!-- livebook:{"app_settings":{"slug":"versuchsplan-antraege","access_type":"protected","show_source":false,"output_type":"rich"}} -->
+
+# Versuchsplanung · Anträge verwalten
+
+```elixir
+Mix.install([
+  {:kino, "~> 0.19.0"},
+  {:kino_vega_lite, "~> 0.1"},
+  {:kino_reprint, path: "/opt/kino_reprint"}
+])
+```
+
+Aufgebaut aus Kino-Komponenten: ein `Kino.Control.form` mit
+`report_changes: true` liefert dem Listener fortlaufend die aktuellen
+Werte (Listener sind eigene Prozesse und dürfen Inputs nicht selbst
+lesen). Parameter-Karten mit einzelnen Wert-Feldern, „＋ Wert"/„− Wert"
+bauen das Formular mit erhaltenen Werten neu auf, `Kino.DataTable` +
+`Kino.VegaLite` für Tabelle und Charts, reaktive Select-Zelle für den
+Design-Raum. Kein handgeschriebenes HTML/JS.
+
+## Hilfsfunktionen (reines Elixir)
+
+```elixir
+defmodule AntraegeLib do
+  def axis_suffix(f) do
+    if is_binary(f["unit"]) and f["unit"] != "", do: " [#{f["unit"]}]", else: ""
+  end
+
+  def value(s) do
+    case Float.parse(s) do
+      {n, ""} -> n
+      _ -> s
+    end
+  end
+
+  def table_rows(plans) do
+    Enum.map(plans, fn t ->
+      %{
+        Name: t["name"],
+        Revision: t["revision"],
+        Zielgröße: t["spec"]["goal"],
+        Prozessparameter: Enum.map_join(t["spec"]["factors"], ", ", fn f -> "#{f["name"]}#{axis_suffix(f)} (#{length(f["levels"])} Werte)" end),
+        Läufe: length(t["spec"]["runs"]),
+        Erstellt: String.slice(t["inserted_at"], 0, 16) |> String.replace("T", " ")
+      }
+    end)
+  end
+
+  def bar_spec(plans) do
+    VegaLite.from_spec(%{
+      "data" => %{
+        "values" =>
+          Enum.take(plans, 10)
+          |> Enum.map(fn t -> %{"antrag" => "#{t["name"]} (R#{t["revision"]})", "laeufe" => length(t["spec"]["runs"])} end)
+      },
+      "mark" => "bar",
+      "encoding" => %{
+        "x" => %{"field" => "antrag", "type" => "nominal", "title" => "Antrag", "sort" => nil},
+        "y" => %{"field" => "laeufe", "type" => "quantitative", "title" => "Läufe"},
+        "tooltip" => [%{"field" => "antrag"}, %{"field" => "laeufe"}]
+      }
+    })
+  end
+
+  def scatter_spec(t) do
+    [f1, f2] = t["spec"]["factors"]
+
+    VegaLite.from_spec(%{
+      "data" => %{
+        "values" =>
+          Enum.map(t["spec"]["runs"], fn r ->
+            %{"x" => r["values"][f1["name"]], "y" => r["values"][f2["name"]], "lauf" => r["run"]}
+          end)
+      },
+      "mark" => %{"type" => "point", "filled" => true},
+      "encoding" => %{
+        "x" => %{"field" => "x", "type" => "quantitative", "title" => f1["name"] <> AntraegeLib.axis_suffix(f1), "scale" => %{"zero" => false}},
+        "y" => %{"field" => "y", "type" => "quantitative", "title" => f2["name"] <> AntraegeLib.axis_suffix(f2), "scale" => %{"zero" => false}},
+        "tooltip" => [%{"field" => "lauf"}, %{"field" => "x"}, %{"field" => "y"}]
+      }
+    })
+  end
+
+  def matrix_rows(t) do
+    names = Enum.map(t["spec"]["factors"], & &1["name"])
+
+    Enum.map(t["spec"]["runs"], fn r ->
+      Map.merge(%{"Lauf" => r["run"]}, Map.new(names, fn n -> {n, r["values"][n]} end))
+    end)
+  end
+end
+```
+
+## Tabelle und Chart (dynamische Region)
+
+```elixir
+main = Kino.Frame.new()
+status = Kino.Frame.new()
+form_frame = Kino.Frame.new()
+buttons_frame = Kino.Frame.new()
+
+render = fn ->
+  plans = KinoReprint.trial_plans()
+
+  Kino.Frame.render(
+    main,
+    Kino.Layout.grid([
+      Kino.DataTable.new(AntraegeLib.table_rows(plans)),
+      Kino.VegaLite.new(AntraegeLib.bar_spec(plans))
+    ])
+  )
+end
+
+render.()
+main
+```
+
+## Beispiel zum Verständnis
+
+| Feld | Beispiel |
+|---|---|
+| Name der Versuchsreihe | Rauheit vs. Drucktemperatur |
+| Zielgröße | Rauheit Ra in µm (wird pro Lauf gemessen) |
+| Parameter 1: Name / Einheit | Drucktemperatur / °C |
+| Parameter 1: Wert 1 / 2 / 3 | 205 / 215 / 225 |
+| Parameter 2: Name / Einheit | Speed / mm/s |
+| Parameter 2: Wert 1 / 2 | 40 / 60 |
+
+Ergebnis: 6 Läufe (jede Kombination), pro Lauf eine Messung der Zielgröße.
+Die Werte sind die *Eingaben*, die systematisch variiert werden — Messwerte
+entstehen erst bei der Durchführung.
+
+## Formular-Zustand und Aufbau
+
+Der Agent hält die letzten Formularwerte (`data`) und die Werte-Anzahl
+pro Parameter (`counts`). `build_form` erzeugt das Formular mit diesen Werten
+als Defaults, hängt den Listener an (change → Zustand merken, submit →
+Antrag speichern) und rendert es in den Frame. Die Werte-Buttons ändern
+nur `counts` und rufen `build_form` erneut auf — Eingaben bleiben erhalten.
+
+```elixir
+{:ok, store} = Agent.start(fn -> %{data: %{}, counts: Map.new(1..6, &{&1, 1}), n: 2} end)
+
+add_buttons = for i <- 1..6, do: Kino.Control.button("＋ Wert (Parameter #{i})")
+rm_buttons = for i <- 1..6, do: Kino.Control.button("− Wert (Parameter #{i})")
+
+build_form = fn n ->
+  %{data: data, counts: counts} = Agent.get(store, & &1)
+  get = fn key, default -> Map.get(data, key, default) end
+
+  factor_fields =
+    for i <- 1..n, j <- 1..counts[i] do
+      if j == 1 do
+        [
+          {:"parameter#{i}_name",
+           Kino.Input.text("Prozessparameter #{i} — Name", default: get.(:"parameter#{i}_name", ""), placeholder: "z. B. Drucktemperatur")},
+          {:"parameter#{i}_einheit",
+           Kino.Input.text("Prozessparameter #{i} — Einheit", default: get.(:"parameter#{i}_einheit", ""), placeholder: "z. B. °C (leer bei qualitativen Werten)")},
+          {:"parameter#{i}_wert1",
+           Kino.Input.text("Prozessparameter #{i} — Wert 1", default: get.(:"parameter#{i}_wert1", ""), placeholder: "z. B. 205 — erste Einstellung, die gefahren wird")}
+        ]
+      else
+        [
+          {:"parameter#{i}_wert#{j}",
+           Kino.Input.text("Prozessparameter #{i} — Wert #{j}", default: get.(:"parameter#{i}_wert#{j}", ""), placeholder: "z. B. 215 — weitere Einstellung zum Vergleich")}
+        ]
+      end
+    end
+
+  form =
+    Kino.Control.form(
+      [
+        name: Kino.Input.text("Name der Versuchsreihe", default: get.(:name, ""), placeholder: "z. B. Rauheit vs. Drucktemperatur"),
+        goal: Kino.Input.text("Zielgröße (was wird gemessen?)", default: get.(:goal, ""), placeholder: "z. B. Rauheit Ra in µm")
+      ] ++ List.flatten(factor_fields) ++
+        [
+          replicates: Kino.Input.number("Wiederholungen pro Kombination", default: get.(:replicates, 1)),
+          randomize: Kino.Input.checkbox("Laufreihenfolge randomisieren", default: get.(:randomize, true)),
+          seed: Kino.Input.number("Seed (reproduzierbare Randomisierung)", default: get.(:seed, 1))
+        ],
+      submit: "Antrag speichern",
+      report_changes: true
+    )
+
+  Kino.listen(form, fn
+    %{type: :change, data: d} ->
+      Agent.update(store, &Map.put(&1, :data, d))
+
+    %{type: :submit, data: d} ->
+      Agent.update(store, &Map.put(&1, :data, d))
+      %{counts: counts, n: n} = Agent.get(store, & &1)
+
+      factors =
+        for i <- 1..n do
+          levels =
+            for j <- 1..counts[i] do
+              String.trim(d[:"parameter#{i}_wert#{j}"] || "")
+            end
+
+          %{
+            "name" => String.trim(d[:"parameter#{i}_name"] || ""),
+            "unit" => String.trim(d[:"parameter#{i}_einheit"] || ""),
+            "levels" => levels |> Enum.reject(&(&1 == "")) |> Enum.map(&AntraegeLib.value/1)
+          }
+        end
+
+      draft = %{
+        "name" => String.trim(d[:name] || ""),
+        "goal" => String.trim(d[:goal] || ""),
+        "factors" => factors,
+        "replicates" => Map.get(d, :replicates, 1),
+        "randomize" => d[:randomize] || false,
+        "seed" => Map.get(d, :seed, 1)
+      }
+
+      result =
+        try do
+          {:ok, KinoReprint.create_trial_plan(draft)}
+        rescue
+          e -> {:error, Exception.message(e)}
+        end
+
+      case result do
+        {:ok, plan} ->
+          render.()
+
+          Kino.Frame.render(
+            status,
+            Kino.Markdown.new(
+              "✓ Antrag „#{plan["name"]}“ gespeichert: Revision #{plan["revision"]}, #{length(plan["spec"]["runs"])} Läufe."
+            )
+          )
+
+        {:error, reason} ->
+          Kino.Frame.render(status, Kino.Markdown.new("**Fehler:** #{reason}"))
+      end
+  end)
+
+  Kino.Frame.render(form_frame, form)
+end
+
+for i <- 1..6 do
+  Kino.listen(Enum.at(add_buttons, i - 1), fn _event ->
+    Agent.update(store, fn s -> put_in(s.counts[i], min(6, s.counts[i] + 1)) end)
+    build_form.(Agent.get(store, & &1.n))
+  end)
+
+  Kino.listen(Enum.at(rm_buttons, i - 1), fn _event ->
+    Agent.update(store, fn s -> put_in(s.counts[i], max(1, s.counts[i] - 1)) end)
+    build_form.(Agent.get(store, & &1.n))
+  end)
+end
+
+build_form.(2)
+:ok
+```
+
+## Anzahl Prozessparameter (reaktiv)
+
+```elixir
+faktor_anzahl = Kino.Input.select("Anzahl Prozessparameter", Enum.map(1..6, &{&1, "#{&1}"}), default: 2)
+faktor_anzahl
+```
+
+```elixir
+n = Kino.Input.read(faktor_anzahl)
+Agent.update(store, &Map.put(&1, :n, n))
+build_form.(n)
+
+buttons =
+  for i <- 1..n do
+    Kino.Layout.grid([Enum.at(add_buttons, i - 1), Enum.at(rm_buttons, i - 1)])
+  end
+
+Kino.Frame.render(buttons_frame, Kino.Layout.grid(buttons, columns: 1))
+
+hinweis =
+  Kino.Markdown.new("""
+  **Wert 1, Wert 2, … = die Einstellungen, die du im Versuch vergleichen willst** (Eingaben, keine Messergebnisse).
+  Beispiel: Prozessparameter „Drucktemperatur" [°C] mit Wert 1 = 205, Wert 2 = 215, Wert 3 = 225 und
+  „Speed" [mm/s] mit Wert 1 = 40, Wert 2 = 60 → vollfaktoriell 3 × 2 = 6 Läufe.
+  Pro Lauf wird mit genau einer Kombination gedruckt und die Zielgröße (z. B. Rauheit Ra in µm) gemessen.
+  Nur Wert 1 je Parameter = eine Kombination = 1 Lauf (Beispiel-Modus).
+  """)
+
+Kino.Layout.grid([buttons_frame, hinweis, form_frame, status])
+```
+
+## Aktualisieren
+
+```elixir
+refresh = Kino.Control.button("Aktualisieren")
+Kino.listen(refresh, fn _event -> render.() end)
+refresh
+```
+
+## Design-Raum eines Antrags (reaktiv)
+
+Die Auswahl-Zelle wertet sich bei jeder Änderung automatisch neu aus —
+die darunterliegende Zelle liest den Input und rendert Matrix + Scatter.
+Nach neuen Anträgen diese Zelle einmal neu auswerten, damit die Liste
+vollständig ist.
+
+```elixir
+plans = KinoReprint.trial_plans()
+
+options =
+  case plans do
+    [] -> [{"", "— noch keine Anträge —"}]
+    _ -> Enum.map(plans, fn t -> {t["id"], "#{t["name"]} (Revision #{t["revision"]})"} end)
+  end
+
+auswahl = Kino.Input.select("Antrag für Design-Raum", options)
+auswahl
+```
+
+```elixir
+id = Kino.Input.read(auswahl)
+
+case Enum.find(KinoReprint.trial_plans(), &(&1["id"] == id)) do
+  nil ->
+    Kino.Markdown.new("Kein Antrag vorhanden — oben einen neuen Antrag anlegen.")
+
+  t ->
+    scatter =
+      if length(t["spec"]["factors"]) == 2 and
+           Enum.all?(t["spec"]["factors"], fn f -> Enum.all?(f["levels"], &is_number/1) end) do
+        Kino.VegaLite.new(AntraegeLib.scatter_spec(t))
+      else
+        Kino.Markdown.new("_Design-Raum-Chart nur bei zwei numerischen Faktoren._")
+      end
+
+    Kino.Layout.grid([Kino.DataTable.new(AntraegeLib.matrix_rows(t)), scatter])
+end
+```
+
+## Als App veröffentlichen
+
+App-Metadaten sind gesetzt (`slug: versuchsplan-antraege`, Code ausgeblendet,
+geschützter Zugriff). In Livebook die App-Einstellungen der Session öffnen
+(Raketen-Symbol) → Deploy bestätigen → die App läuft unter
+`http://127.0.0.1:8080/apps/versuchsplan-antraege`. In der App-Ansicht sind
+nur Inputs, Buttons und Outputs sichtbar — genau diese Komponenten.

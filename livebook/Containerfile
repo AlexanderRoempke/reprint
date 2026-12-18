@@ -1,0 +1,41 @@
+# Livebook v0.19.12 plus rust-language.patch: Rust as a first-class code cell
+# language, evaluated through the Reprint platform's isolated Rust worker.
+FROM docker.io/hexpm/elixir:1.20.5-erlang-29.1.3-ubuntu-noble-20261120.1 AS src
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN git clone --depth 1 --branch v0.19.12 https://github.com/livebook-dev/livebook /src
+COPY rust-language.patch /tmp/rust-language.patch
+RUN cd /src && git apply /tmp/rust-language.patch
+
+FROM docker.io/hexpm/elixir:1.20.5-erlang-29.1.3-ubuntu-noble-20261120.1 AS build
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates git \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+ENV ERL_FLAGS="+JMsingle true"
+RUN mix local.hex --force && mix local.rebar --force
+ENV MIX_ENV=prod
+COPY --from=src /src/mix.exs /src/mix.lock ./
+COPY --from=src /src/config config
+RUN mix do deps.get, deps.compile
+COPY --from=src /src/rel rel
+COPY --from=src /src/priv/.gitkeep priv/.gitkeep
+COPY --from=src /src/iframe/priv/static/iframe iframe/priv/static/iframe
+COPY --from=src /src/proto proto
+COPY --from=src /src/assets assets
+COPY --from=src /src/lib lib
+COPY --from=src /src/README.md README.md
+RUN mix do compile + assets.setup + release livebook
+
+FROM docker.io/hexpm/elixir:1.20.5-erlang-29.1.3-ubuntu-noble-20261120.1
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates libncurses5-dev git openssh-client wget cmake \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /data
+ENV HOME=/home/livebook
+RUN mkdir $HOME && chmod 777 $HOME
+RUN mix local.hex --force && mix local.rebar --force
+ENV LIVEBOOK_IP="::"
+ENV LIVEBOOK_HOME=/data
+COPY --from=build /app/_build/prod/rel/livebook /app
+RUN chmod -R go=u /app && chmod -R go=u $HOME
+CMD ["/app/bin/server"]

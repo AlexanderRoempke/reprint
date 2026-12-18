@@ -1,0 +1,69 @@
+# Reprint · Freier Rust-Code
+
+## So funktioniert es
+
+Rust ist in diesem Livebook eine **echte Cellsprache** wie Elixir, Erlang
+und Python: im Sprachmenü der Zelle (**+ Elixir ▾ → Rust**) auswählen und
+direkt Rust schreiben. Beim Auswerten wird der Code im **isolierten
+Rust-Container** der Plattform kompiliert (`rustc`, Edition 2021) und dort
+ausgeführt — nicht auf dem Livebook-Server und nicht auf dem Pi.
+Kein Setup, kein Secret nötig.
+
+Randbedingungen der Sandbox:
+
+* nur die Standardbibliothek, **keine externen Crates, kein Netzwerk**
+* 30 s Kompilierung, 5 s Laufzeit, 256 MB Speicher, 1 CPU
+* Container ist read-only, ohne Capabilities
+
+```rust
+fn main() {
+    let values = [2.0, 4.0, 6.0];
+    let mean = values.iter().sum::<f64>() / values.len() as f64;
+    println!("mean = {mean}");
+}
+```
+
+## Fehler sind Ergebnisse
+
+Compile-Fehler und Panics kommen sichtbar zurück, statt die Zelle abstürzen zu lassen:
+
+```rust
+fn main() { let x: i32 = "keine Zahl"; }
+```
+
+```rust
+fn main() { panic!("bewusster Fehler"); }
+```
+
+## Ergebnisse in Elixir weiterverwenden
+
+Jede Rust-Zelle legt ihr Ergebnis als Variable `rust_result` ab
+(`status`, `stdout`, `stderr`, `exit_code`). Nachfolgende Elixir-Zellen
+können direkt damit weiterrechnen — die nächste Rust-Zelle überschreibt
+die Variable:
+
+```rust
+fn main() { println!("{}", (1..=100).sum::<u64>()); }
+```
+
+```elixir
+rust_result["stdout"] |> String.trim() |> String.to_integer()
+```
+
+## Ergebnisse in Python lesen
+
+Python einmalig über das Sprachmenü der Zelle aktivieren (Livebook legt
+dann die Setup-Zelle an). Pythonx übergibt Elixir-Strings als Python
+`bytes` — entweder direkt mit `b"..."`-Keys und `.decode()` arbeiten:
+
+```python
+int(rust_result[b"stdout"].decode().strip())
+```
+
+oder einmal pro Session normalisieren; danach gelten String-Keys in
+Python, und die Variable bleibt auch für Elixir-Zellen eine normale Map:
+
+```python
+rust_result = {k.decode(): v.decode() if isinstance(v, bytes) else v for k, v in rust_result.items()}
+int(rust_result["stdout"].strip())
+```
